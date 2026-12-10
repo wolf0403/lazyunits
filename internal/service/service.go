@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
 // Package service handles discovery, inspection and control of systemd
 // user service units. It contains no UI logic.
 package service

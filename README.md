@@ -84,4 +84,8 @@ See [AGENTS.md](AGENTS.md) for the full design spec.
 
 ## License
 
-TBD
+lazyunits is free software: you can redistribute it and/or modify it under
+the terms of the **GNU General Public License v2** as published by the Free
+Software Foundation. See [LICENSE](LICENSE) for the full text.
+
+SPDX-License-Identifier: GPL-2.0-only

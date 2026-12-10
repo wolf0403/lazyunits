@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
 // lazyunits is a TUI for managing systemd user service units found under
 // ~/.config/systemd/user.
 package main

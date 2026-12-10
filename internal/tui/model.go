@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
 // Package tui implements the multi-column Bubble Tea interface for
 // lazyunits. It contains no systemd knowledge; everything goes through
 // service.Manager.
