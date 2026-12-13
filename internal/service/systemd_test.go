@@ -7,7 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
 	"testing"
 )
 
@@ -21,7 +21,7 @@ func (f fakeRunner) Run(_ context.Context, _ string, args ...string) ([]byte, er
 }
 
 func TestStateParsing(t *testing.T) {
-	showOut := "ActiveState=active\nSubState=running\nUnitFileState=enabled\n"
+	showOut := "ActiveState=active\nSubState=running\nUnitFileState=enabled\nDescription=Foo\n"
 	statusOut := "\x1b[0;32m●\x1b[0m foo.service - Foo\n     Active: active (running)\n"
 	r := fakeRunner{fn: func(args []string) ([]byte, error) {
 		switch args[1] { // systemctl --user <verb> foo.service ...
@@ -38,7 +38,7 @@ func TestStateParsing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.ActiveState != "active" || st.SubState != "running" || st.UnitFileState != "enabled" {
+	if st.ActiveState != "active" || st.SubState != "running" || st.UnitFileState != "enabled" || st.Description != "Foo" {
 		t.Errorf("unexpected state: %+v", st)
 	}
 	if st.StatusText != "● foo.service - Foo\n     Active: active (running)\n" {
@@ -78,78 +78,64 @@ func TestStateNoOutput(t *testing.T) {
 	}
 }
 
-func TestEditNoChange(t *testing.T) {
+func TestDiscoverTransient(t *testing.T) {
 	dir := t.TempDir()
-	unit := filepath.Join(dir, "foo.service")
-	os.WriteFile(unit, []byte("[Unit]\nDescription=Foo\n"), 0o644)
-
-	// Editor that changes nothing.
-	script := filepath.Join(dir, "noop-editor.sh")
-	os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755)
-	t.Setenv("EDITOR", script)
-
-	var called []string
-	mgr := NewSystemdManager(fakeRunner{fn: func(args []string) ([]byte, error) {
-		called = args
-		return nil, nil
-	}}, dir)
-
-	reloaded, err := mgr.Edit(context.Background(), Service{Name: "foo.service", Path: unit})
-	if err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "local.service"), []byte("[Unit]\nDescription=Local\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if reloaded {
-		t.Error("expected no reload when file unchanged")
+	if err := os.WriteFile(filepath.Join(dir, "zebra.service"), nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if len(called) != 0 {
-		t.Errorf("runner should not be called, got %v", called)
+	r := fakeRunner{fn: func(args []string) ([]byte, error) {
+		want := []string{"--user", "list-unit-files", "--type=service", "--state=transient", "--no-legend", "--no-pager", "--full"}
+		if !slices.Equal(args, want) {
+			t.Fatalf("args = %v, want %v", args, want)
+		}
+		return []byte("local.service transient -\nhc.service transient -\nhc.service transient -\nignore.scope transient -\nother.service enabled -\n"), nil
+	}}
+	got, err := NewSystemdManager(r, dir).Discover(context.Background())
+	want := []Service{
+		{Name: "zebra.service", Path: filepath.Join(dir, "zebra.service")},
+		{Name: "hc.service", Transient: true},
+		{Name: "local.service", Path: filepath.Join(dir, "local.service"), Description: "Local", Transient: true},
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("Discover = %v, %v; want %v", got, err, want)
+	}
+	got, err = NewSystemdManager(r, filepath.Join(dir, "missing")).Discover(context.Background())
+	if err != nil || len(got) != 2 {
+		t.Fatalf("Discover with no local directory = %v, %v", got, err)
 	}
 }
 
-func TestEditChangeTriggersDaemonReload(t *testing.T) {
+func TestDiscoverRuntimeFailureKeepsLocalUnits(t *testing.T) {
 	dir := t.TempDir()
-	unit := filepath.Join(dir, "foo.service")
-	os.WriteFile(unit, []byte("[Unit]\nDescription=Foo\n"), 0o644)
-
-	// Editor that appends a line.
-	script := filepath.Join(dir, "editing-editor.sh")
-	os.WriteFile(script, []byte("#!/bin/sh\necho '[Service]' >> \"$1\"\n"), 0o755)
-	t.Setenv("EDITOR", script)
-
-	var called []string
-	mgr := NewSystemdManager(fakeRunner{fn: func(args []string) ([]byte, error) {
-		called = args
-		return nil, nil
-	}}, dir)
-
-	reloaded, err := mgr.Edit(context.Background(), Service{Name: "foo.service", Path: unit})
-	if err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "local.service"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !reloaded {
-		t.Fatal("expected reload after change")
-	}
-	if len(called) != 2 || called[0] != "--user" || called[1] != "daemon-reload" {
-		t.Errorf("runner args = %v, want [--user daemon-reload]", called)
-	}
-	data, _ := os.ReadFile(unit)
-	if !strings.Contains(string(data), "[Service]") {
-		t.Errorf("unit file not edited: %q", data)
+	failure := errors.New("no user manager")
+	r := fakeRunner{fn: func([]string) ([]byte, error) { return nil, failure }}
+	got, err := NewSystemdManager(r, dir).Discover(context.Background())
+	if !errors.Is(err, failure) || len(got) != 1 || got[0].Name != "local.service" {
+		t.Fatalf("Discover = %v, %v", got, err)
 	}
 }
 
-func TestEditMissingEditorBinary(t *testing.T) {
-	dir := t.TempDir()
-	unit := filepath.Join(dir, "foo.service")
-	os.WriteFile(unit, []byte("[Unit]\nDescription=Foo\n"), 0o644)
-	t.Setenv("EDITOR", "/nonexistent/editor-binary-xyz")
-
-	mgr := NewSystemdManager(fakeRunner{fn: func(args []string) ([]byte, error) {
-		return nil, nil
-	}}, dir)
-
-	if _, err := mgr.Edit(context.Background(), Service{Name: "foo.service", Path: unit}); err == nil {
-		t.Fatal("expected error for missing editor binary")
+func TestShow(t *testing.T) {
+	svc := Service{Name: "hc.service"}
+	for _, failure := range []error{nil, errors.New("unit no longer exists")} {
+		body := "# /run/user/1000/systemd/transient/hc.service\n[Service]\nExecStart=/bin/true\n"
+		r := fakeRunner{fn: func(args []string) ([]byte, error) {
+			want := []string{"--user", "cat", "--no-pager", "--", svc.Name}
+			if !slices.Equal(args, want) {
+				t.Fatalf("args = %v, want %v", args, want)
+			}
+			return []byte(body), failure
+		}}
+		got, err := NewSystemdManager(r, ".").Show(context.Background(), svc)
+		if !errors.Is(err, failure) || (failure == nil && got != body) || (failure != nil && got != "") {
+			t.Errorf("Show = %q, %v; command error = %v", got, err, failure)
+		}
 	}
 }
 
@@ -194,6 +180,11 @@ func TestActionsAvailability(t *testing.T) {
 			want: map[Action]bool{ActionStart: true, ActionStop: false, ActionEnable: true, ActionDisable: false},
 		},
 		{
+			name: "transient cannot be enabled or disabled",
+			st:   State{ActiveState: "active", UnitFileState: "transient"},
+			want: map[Action]bool{ActionStart: false, ActionStop: true, ActionEnable: false, ActionDisable: false},
+		},
+		{
 			name: "failed",
 			st:   State{ActiveState: "failed", UnitFileState: "enabled"},
 			want: map[Action]bool{ActionStart: true, ActionStop: false, ActionEnable: false, ActionDisable: true},
@@ -229,5 +220,5 @@ func TestActionsAvailability(t *testing.T) {
 }
 
 func alwaysAvailable(act Action) bool {
-	return act == ActionJournal || act == ActionEdit
+	return act == ActionJournal || act == ActionShow
 }

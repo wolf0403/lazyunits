@@ -10,15 +10,17 @@ import (
 	"strings"
 )
 
-// Service is a discovered systemd user service unit file.
+// Service is a discovered systemd user service unit.
 type Service struct {
 	// Name is the unit file name, e.g. "gufo.service".
 	Name string
-	// Path is the absolute path of the unit file.
+	// Path is the absolute path of a local unit file, if discovered on disk.
 	Path string
 	// Description is the Description= field from the [Unit] section
 	// (empty if not present or the file could not be read).
 	Description string
+	// Transient reports whether the user manager lists this as a transient unit.
+	Transient bool
 }
 
 // Label returns the service name without the ".service" suffix.
@@ -39,6 +41,8 @@ type State struct {
 	UnitFileState string
 	// StatusText is the raw (ANSI-stripped) `systemctl --user status` output.
 	StatusText string
+	// Description is the description reported by the user manager.
+	Description string
 	// Err is non-nil if the state could not be determined. Unknown states
 	// are never silently collapsed into inactive/disabled.
 	Err error
@@ -55,9 +59,8 @@ const (
 	// ActionJournal is not a state change: it attaches the terminal to
 	// `journalctl --user -u <unit> --follow` until the user quits it.
 	ActionJournal
-	// ActionEdit opens the unit file in $EDITOR with the terminal attached;
-	// if the file was modified, `systemctl --user daemon-reload` is run.
-	ActionEdit
+	// ActionShow displays the unit contents without editing.
+	ActionShow
 )
 
 // String returns the systemctl verb for the action.
@@ -73,8 +76,8 @@ func (a Action) String() string {
 		return "disable"
 	case ActionJournal:
 		return "journal"
-	case ActionEdit:
-		return "edit"
+	case ActionShow:
+		return "show"
 	default:
 		return "unknown"
 	}
@@ -103,21 +106,21 @@ func Actions(st State) []ActionItem {
 	return []ActionItem{
 		{ActionStart, canStart},
 		{ActionStop, canStop},
-		{ActionEnable, st.UnitFileState != "enabled"},
-		{ActionDisable, st.UnitFileState != "disabled"},
+		{ActionEnable, st.UnitFileState != "enabled" && st.UnitFileState != "transient"},
+		{ActionDisable, st.UnitFileState != "disabled" && st.UnitFileState != "transient"},
 		// The journal and the unit file are always available, regardless of
 		// runtime state knowledge.
 		{ActionJournal, true},
-		{ActionEdit, true},
+		{ActionShow, true},
 	}
 }
 
 // Manager is the interface the UI uses to interact with systemd. The UI
 // layer must not shell out to systemctl itself.
 type Manager interface {
-	// Discover returns all *.service unit files in the user unit directory,
-	// sorted by name.
-	Discover() ([]Service, error)
+	// Discover returns local services followed by transient services, each sorted by name.
+	// An error may accompany partial results.
+	Discover(ctx context.Context) ([]Service, error)
 	// State returns the current runtime state of a service.
 	State(ctx context.Context, svc Service) (State, error)
 	// Run performs an action on a service.
@@ -127,12 +130,8 @@ type Manager interface {
 	// command exits. The caller is responsible for releasing and
 	// restoring the terminal around this call.
 	Journal(ctx context.Context, svc Service) error
-	// Edit opens the unit file in $EDITOR (falling back to vi) with the
-	// terminal attached and blocks until the editor exits. If the file
-	// changed, `systemctl --user daemon-reload` is run; the first return
-	// value reports whether a reload happened. The caller is responsible
-	// for releasing and restoring the terminal around this call.
-	Edit(ctx context.Context, svc Service) (reloaded bool, err error)
+	// Show returns the unit contents for read-only display.
+	Show(ctx context.Context, svc Service) (string, error)
 }
 
 // Filter returns the services whose name matches the query using FuzzyMatch,
@@ -147,7 +146,12 @@ func Filter(services []Service, query string) []Service {
 	return out
 }
 
-// SortByName sorts services alphabetically by file name.
-func SortByName(services []Service) {
-	sort.Slice(services, func(i, j int) bool { return services[i].Name < services[j].Name })
+// sortServices puts transient services last and sorts each group by name.
+func sortServices(services []Service) {
+	sort.Slice(services, func(i, j int) bool {
+		if services[i].Transient != services[j].Transient {
+			return !services[i].Transient
+		}
+		return services[i].Name < services[j].Name
+	})
 }

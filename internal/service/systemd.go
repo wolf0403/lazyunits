@@ -64,30 +64,54 @@ func UserUnitDir() (string, error) {
 	return filepath.Join(base, "systemd", "user"), nil
 }
 
-// Discover lists all *.service files directly inside the unit directory
-// (non-recursive), with best-effort Description parsing.
-func (m *SystemdManager) Discover() ([]Service, error) {
-	entries, err := os.ReadDir(m.dir)
-	if err != nil {
-		return nil, fmt.Errorf("reading unit directory %s: %w", m.dir, err)
+// Discover merges top-level local service files with transient user services.
+func (m *SystemdManager) Discover(ctx context.Context) ([]Service, error) {
+	entries, dirErr := os.ReadDir(m.dir)
+	if errors.Is(dirErr, os.ErrNotExist) {
+		dirErr = nil
+	} else if dirErr != nil {
+		dirErr = fmt.Errorf("reading unit directory %s: %w", m.dir, dirErr)
 	}
 	var out []Service
+	index := make(map[string]int)
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".service") {
 			continue
 		}
 		p := filepath.Join(m.dir, e.Name())
 		desc, _ := ParseDescription(p)
+		index[e.Name()] = len(out)
 		out = append(out, Service{Name: e.Name(), Path: p, Description: desc})
 	}
-	SortByName(out)
-	return out, nil
+
+	data, runtimeErr := m.runner.Run(ctx, "systemctl", "--user", "list-unit-files",
+		"--type=service", "--state=transient", "--no-legend", "--no-pager", "--full")
+	if runtimeErr != nil {
+		runtimeErr = fmt.Errorf("listing transient user services: %w", runtimeErr)
+	} else {
+		for _, line := range strings.Split(string(data), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 || fields[1] != "transient" ||
+				!strings.HasSuffix(fields[0], ".service") {
+				continue
+			}
+			name := fields[0]
+			if i, ok := index[name]; ok {
+				out[i].Transient = true
+				continue
+			}
+			index[name] = len(out)
+			out = append(out, Service{Name: name, Transient: true})
+		}
+	}
+	sortServices(out)
+	return out, errors.Join(dirErr, runtimeErr)
 }
 
 // State queries the service's active state, unit-file state and status text.
 func (m *SystemdManager) State(ctx context.Context, svc Service) (State, error) {
 	out, err := m.runner.Run(ctx, "systemctl", "--user", "show", "--no-pager", svc.Name,
-		"--property=ActiveState", "--property=SubState", "--property=UnitFileState")
+		"--property=ActiveState", "--property=SubState", "--property=UnitFileState", "--property=Description")
 	props := parseProperties(string(out))
 	if len(props) == 0 {
 		// No usable output: report failure regardless of exit status.
@@ -100,6 +124,7 @@ func (m *SystemdManager) State(ctx context.Context, svc Service) (State, error) 
 		ActiveState:   props["ActiveState"],
 		SubState:      props["SubState"],
 		UnitFileState: props["UnitFileState"],
+		Description:   props["Description"],
 	}
 	// Best effort: status text for display; a failure here does not fail State.
 	if sout, _ := m.runner.Run(ctx, "systemctl", "--user", "status", "--no-pager", "--full", svc.Name); len(sout) > 0 {
@@ -137,41 +162,13 @@ func (m *SystemdManager) Journal(ctx context.Context, svc Service) error {
 	return nil
 }
 
-// Edit opens the unit file in $EDITOR (falling back to vi) attached to the
-// current terminal. If the file content changed, daemon-reload is run via
-// the manager's runner; the first return value reports whether that happened.
-func (m *SystemdManager) Edit(ctx context.Context, svc Service) (bool, error) {
-	before, err := os.ReadFile(svc.Path)
+// Show returns the backing unit file and any drop-ins without editing them.
+func (m *SystemdManager) Show(ctx context.Context, svc Service) (string, error) {
+	out, err := m.runner.Run(ctx, "systemctl", "--user", "cat", "--no-pager", "--", svc.Name)
 	if err != nil {
-		return false, fmt.Errorf("reading %s: %w", svc.Path, err)
+		return "", fmt.Errorf("showing %s: %w", svc.Name, err)
 	}
-
-	editor := strings.Fields(os.Getenv("EDITOR"))
-	if len(editor) == 0 {
-		editor = []string{"vi"}
-	}
-	cmd := exec.CommandContext(ctx, editor[0], append(editor[1:], svc.Path)...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if err := cmd.Run(); err != nil {
-		var ee *exec.ExitError
-		if !errors.As(err, &ee) {
-			return false, fmt.Errorf("%s %s: %w", editor[0], svc.Path, err)
-		}
-		// Editor exited non-zero (e.g. killed); still check for changes below.
-	}
-
-	after, err := os.ReadFile(svc.Path)
-	if err != nil {
-		return false, fmt.Errorf("reading %s: %w", svc.Path, err)
-	}
-	if bytes.Equal(before, after) {
-		return false, nil
-	}
-
-	if _, err := m.runner.Run(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
-		return true, fmt.Errorf("daemon-reload after editing %s: %w", svc.Name, err)
-	}
-	return true, nil
+	return string(out), nil
 }
 
 // parseProperties parses systemd's Key=Value show output.

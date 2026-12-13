@@ -3,6 +3,7 @@
 package service
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -77,8 +78,8 @@ func TestDiscover(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mgr := NewSystemdManager(ExecRunner{}, dir)
-	svcs, err := mgr.Discover()
+	mgr := NewSystemdManager(fakeRunner{fn: func([]string) ([]byte, error) { return nil, nil }}, dir)
+	svcs, err := mgr.Discover(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

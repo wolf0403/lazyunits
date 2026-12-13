@@ -24,6 +24,7 @@ type mode int
 const (
 	modeList mode = iota
 	modeDetail
+	modeUnit
 )
 
 // Model is the root Bubble Tea model.
@@ -53,6 +54,8 @@ type Model struct {
 	loading   bool
 	actionSel int
 
+	unitContent   string
+	unitOffset    int
 	pendingAction bool
 	message       string
 	messageIsErr  bool
@@ -87,15 +90,16 @@ type actionMsg struct {
 	err  error
 }
 
-type editMsg struct {
-	name     string
-	reloaded bool
-	err      error
+type showMsg struct {
+	content string
+	err     error
 }
 
 func (m *Model) Init() tea.Cmd {
 	return func() tea.Msg {
-		svcs, err := m.mgr.Discover()
+		ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+		defer cancel()
+		svcs, err := m.mgr.Discover(ctx)
 		return servicesMsg{services: svcs, err: err}
 	}
 }
@@ -109,7 +113,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case servicesMsg:
 		if msg.err != nil {
 			m.message, m.messageIsErr = msg.err.Error(), true
-			return m, nil
 		}
 		m.services = msg.services
 		return m, m.applyFilter()
@@ -123,7 +126,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.message, m.messageIsErr = msg.err.Error(), true
 		}
-		m.actionSel = firstEnabled(m.state)
+		m.actionSel = len(service.Actions(m.state)) - 1
+		m.actionSel = m.nextAction(service.Actions(m.state), 1)
 		return m, nil
 
 	case actionMsg:
@@ -139,20 +143,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.loadState(msg.name)
 
-	case editMsg:
-		if msg.err == nil {
-			// Re-read unit-file metadata (e.g. Description) so the detail
-			// column reflects saved edits, even if daemon-reload wasn't needed.
-			m.refreshUnitInfo(msg.name)
-		}
-		switch {
-		case msg.err != nil:
+	case showMsg:
+		m.pendingAction = false
+		if msg.err != nil {
 			m.message, m.messageIsErr = msg.err.Error(), true
-		case msg.reloaded:
-			m.message, m.messageIsErr = "unit file changed, daemon-reload done", false
-		default:
-			m.message, m.messageIsErr = "no changes", false
+			return m, nil
 		}
+		m.m, m.unitContent, m.unitOffset = modeUnit, msg.content, 0
 		return m, nil
 
 	case tea.KeyMsg:
@@ -170,6 +167,10 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil // ignore input while an action is in flight
 	}
 
+	if m.m == modeUnit {
+		m.handleUnitKey(key)
+		return m, nil
+	}
 	if m.m == modeDetail {
 		return m.handleDetailKey(key)
 	}
@@ -238,7 +239,7 @@ func (m *Model) handleDetailKey(key string) (tea.Model, tea.Cmd) {
 		if svc.Name == "" {
 			return m, nil
 		}
-		// Journal and edit are available even without a known state; other
+		// Journal and show are available even without a known state; other
 		// actions require known state and must be enabled.
 		if !alwaysAvailable(it.Action) && !(it.Enabled && m.stateOK) {
 			return m, nil
@@ -247,8 +248,14 @@ func (m *Model) handleDetailKey(key string) (tea.Model, tea.Cmd) {
 		if it.Action == service.ActionJournal {
 			return m, m.runJournal(svc)
 		}
-		if it.Action == service.ActionEdit {
-			return m, m.runEdit(svc)
+		if it.Action == service.ActionShow {
+			m.pendingAction = true
+			return m, func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+				defer cancel()
+				content, err := m.mgr.Show(ctx, svc)
+				return showMsg{content: content, err: err}
+			}
 		}
 		m.pendingAction = true
 		act := it.Action
@@ -262,44 +269,9 @@ func (m *Model) handleDetailKey(key string) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// refreshUnitInfo re-parses the unit file metadata for the named service
-// and updates both the master list and the filtered view.
-func (m *Model) refreshUnitInfo(name string) {
-	for i := range m.services {
-		if m.services[i].Name != name {
-			continue
-		}
-		if desc, err := service.ParseDescription(m.services[i].Path); err == nil {
-			m.services[i].Description = desc
-		}
-		for j := range m.filtered {
-			if m.filtered[j].Name == name {
-				m.filtered[j].Description = m.services[i].Description
-			}
-		}
-		return
-	}
-}
-
 // alwaysAvailable reports whether an action works without known service state.
 func alwaysAvailable(act service.Action) bool {
-	return act == service.ActionJournal || act == service.ActionEdit
-}
-
-// runEdit suspends the TUI, opens the unit file in $EDITOR in the
-// foreground, and restores the TUI when the editor exits. A changed file
-// triggers daemon-reload inside the manager.
-func (m *Model) runEdit(svc service.Service) tea.Cmd {
-	return func() tea.Msg {
-		if m.prog != nil {
-			m.prog.ReleaseTerminal()
-		}
-		reloaded, err := m.mgr.Edit(context.Background(), svc)
-		if m.prog != nil {
-			m.prog.RestoreTerminal()
-		}
-		return editMsg{name: svc.Name, reloaded: reloaded, err: err}
-	}
+	return act == service.ActionJournal || act == service.ActionShow
 }
 
 // nextAction returns the index of the next enabled action in the given
@@ -313,7 +285,7 @@ func (m *Model) nextAction(items []service.ActionItem, dir int) int {
 	i := m.actionSel
 	for range n {
 		i = (i + dir + n) % n
-		if items[i].Enabled {
+		if alwaysAvailable(items[i].Action) || (m.stateOK && items[i].Enabled) {
 			return i
 		}
 	}
@@ -390,6 +362,8 @@ func (m *Model) loadState(name string) tea.Cmd {
 	m.gen++
 	gen := m.gen
 	m.stateFor = name
+	m.state, m.stateOK = service.State{}, false
+	m.actionSel = m.nextAction(service.Actions(m.state), 1)
 	m.loading = true
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
@@ -404,20 +378,14 @@ func (m *Model) loadSelected() tea.Cmd {
 	return m.loadState(m.selectedName())
 }
 
-func firstEnabled(st service.State) int {
-	items := service.Actions(st)
-	for i, it := range items {
-		if it.Enabled {
-			return i
-		}
-	}
-	return 0
-}
-
 // View renders the multi-column interface.
 func (m *Model) View() string {
 	if m.width == 0 {
 		return "loading…"
+	}
+
+	if m.m == modeUnit {
+		return m.renderUnit()
 	}
 
 	colW := m.width / 2

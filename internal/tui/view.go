@@ -4,6 +4,9 @@ package tui
 
 import (
 	"strings"
+	"unicode"
+
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/charmbracelet/lipgloss"
 
@@ -49,7 +52,37 @@ func (m *Model) renderListColumn(w, h int) string {
 	} else if len(m.filtered) == 0 {
 		lines = append(lines, dimStyle.Render(" no matches"))
 	}
+	// The divider occupies a display row, not a place in the selectable list.
+	divider := -1
 	for i, s := range m.filtered {
+		if s.Transient {
+			if i > 0 {
+				divider = i
+			}
+			break
+		}
+	}
+	rows, cursorRow := len(m.filtered), m.cursor
+	if divider >= 0 {
+		rows++
+		if m.cursor >= divider {
+			cursorRow++
+		}
+	}
+	start := max(0, cursorRow-max(1, h-len(lines))+1)
+	for row := start; row < rows && len(lines) < h; row++ {
+		i := row
+		if divider >= 0 {
+			if row == divider {
+				label := truncate("── Transient ", w)
+				lines = append(lines, dimStyle.Render(label+strings.Repeat("─", w-lipgloss.Width(label))))
+				continue
+			}
+			if row > divider {
+				i--
+			}
+		}
+		s := m.filtered[i]
 		// Truncate the plain text BEFORE styling: truncating a styled
 		// string can cut an ANSI escape sequence in half and leak the
 		// highlight into subsequent rows.
@@ -89,6 +122,9 @@ func (m *Model) renderDetailColumn(w, h int) string {
 	lines = append(lines, "")
 	lines = append(lines, labelStyle.Render("Description"))
 	desc := sel.Description
+	if desc == "" && m.stateOK && m.stateFor == name {
+		desc = m.state.Description
+	}
 	if desc == "" {
 		desc = dimStyle.Render("(none)")
 	}
@@ -97,7 +133,7 @@ func (m *Model) renderDetailColumn(w, h int) string {
 
 	lines = append(lines, labelStyle.Render("Status"))
 	switch {
-	case m.stateFor != name && m.loading:
+	case m.loading:
 		lines = append(lines, dimStyle.Render(" loading…"))
 	case m.stateFor != name || !m.stateOK:
 		lines = append(lines, dimStyle.Render(" unavailable"))
@@ -122,7 +158,7 @@ func (m *Model) renderDetailColumn(w, h int) string {
 	for i, it := range items {
 		label := it.Action.String()
 		viewable := m.stateOK && m.stateFor == name && !m.loading
-		enabled := viewable && (it.Enabled || alwaysAvailable(it.Action))
+		enabled := alwaysAvailable(it.Action) || (viewable && it.Enabled)
 		var row string
 		if !enabled {
 			row = disabledItem.Render("   " + label)
@@ -145,6 +181,48 @@ func (m *Model) renderDetailColumn(w, h int) string {
 		lines = lines[:h]
 	}
 	return lipgloss.NewStyle().Width(w).Height(h).Render(strings.Join(lines, "\n"))
+}
+
+func (m *Model) unitLines() []string {
+	content := strings.ReplaceAll(m.unitContent, "\r\n", "\n")
+	content = strings.ReplaceAll(ansi.Strip(content), "\t", "    ")
+	content = strings.Map(func(r rune) rune {
+		if r != '\n' && unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, content)
+	return strings.Split(ansi.Hardwrap(content, max(1, m.width), true), "\n")
+}
+
+func (m *Model) handleUnitKey(key string) {
+	page := max(1, m.height-2)
+	switch key {
+	case "esc", "left", "q":
+		m.m, m.unitContent = modeDetail, ""
+		return
+	case "up":
+		m.unitOffset--
+	case "down":
+		m.unitOffset++
+	case "pgup":
+		m.unitOffset -= page
+	case "pgdown":
+		m.unitOffset += page
+	default:
+		return
+	}
+	m.unitOffset = min(max(0, m.unitOffset), max(0, len(m.unitLines())-page))
+}
+
+func (m *Model) renderUnit() string {
+	lines := m.unitLines()
+	page := max(1, m.height-2)
+	start := min(m.unitOffset, max(0, len(lines)-page))
+	end := min(start+page, len(lines))
+	title := titleStyle.Render(truncate(m.selectedName()+" · read-only", m.width))
+	help := dimStyle.Render(truncate("↑/↓ scroll · PgUp/PgDn page · Esc back", m.width))
+	return title + "\n" + strings.Join(lines[start:end], "\n") + "\n" + help
 }
 
 func truncate(s string, w int) string {

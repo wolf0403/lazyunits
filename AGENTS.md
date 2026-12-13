@@ -2,13 +2,13 @@
 
 ## Project Overview
 
-**lazyunits** is a TUI (Terminal User Interface) application written in Go for managing systemd service units located in the user directory (`~/.config/systemd/user`).
+**lazyunits** is a TUI (Terminal User Interface) application written in Go for managing systemd service units from the user directory (`~/.config/systemd/user`) or created as transient user services.
 
 It provides a macOS Finder-style multi-column list interface for discovering, inspecting, and controlling user-level systemd services without leaving the terminal.
 
 ## Goal
 
-1. Scan `~/.config/systemd/user` for systemd unit files.
+1. Scan `~/.config/systemd/user` for unit files and query the user manager for transient services.
 2. List all discovered services in a selectable TUI.
 3. Show details and allow the user to perform common service actions.
 
@@ -18,7 +18,7 @@ The interface is a **multi-column list**, similar to macOS Finder's column view:
 
 ### Column 1 — Service List
 
-- Auto-loaded list of all systemd services found under `~/.config/systemd/user`.
+- Auto-loaded list of local unit files and transient user services (e.g. `systemd-run --user` units).
 - Navigation with **Up** / **Down** arrow keys, wrapping around at both ends.
 - Selection in the first column opens/expands details in subsequent columns.
 - **Filtering / search:**
@@ -44,11 +44,8 @@ Below the details, a list of user-selectable actions:
   `journalctl --user -u <unit> --follow` in the foreground attached to the
   terminal, and restores the TUI when that process exits. Always enabled,
   even when the service state is unknown.
-- `edit` — like `journal`: suspends the TUI and opens the unit file in
-  `${EDITOR}` (falling back to `vi`) in the foreground. When the editor
-  exits, the file content is compared with its pre-edit content; if it
-  changed, `systemctl --user daemon-reload` is run and the status bar
-  reports it. Always enabled.
+- `show` — displays the unit file and drop-ins in a scrollable, read-only
+  view. Always enabled.
 
 ### Action Availability
 
@@ -58,8 +55,8 @@ Actions are **greyed out** (disabled, not selectable) when the service is alread
 |-----------|----------------------------------------------|
 | `start`   | Service is already active / running          |
 | `stop`    | Service is already inactive / stopped        |
-| `enable`  | Service is already enabled                   |
-| `disable` | Service is already disabled                  |
+| `enable`  | Service is already enabled or transient                   |
+| `disable` | Service is already disabled or transient                  |
 
 A disabled action cannot be selected with the arrow keys or activated. Up/Down navigation over actions wraps around and skips disabled ones. Disabled actions are rendered greyed out only (no extra markers). The selected action is triggered only by the Enter key (not the right arrow).
 
@@ -78,7 +75,8 @@ A disabled action cannot be selected with the arrow keys or activated. Up/Down n
 ## Expected Commands
 
 - Discover unit files:
-  - Read `~/.config/systemd/user/*.service` (and potentially `*.wants/`, `*.target.wants/`).
+  - Read `~/.config/systemd/user/*.service`.
+  - Query `systemctl --user list-unit-files --type=service --state=transient`.
 - Parse unit file metadata:
   - `Description=` from the `[Unit]` section.
 - Query service status:
@@ -92,9 +90,8 @@ A disabled action cannot be selected with the arrow keys or activated. Up/Down n
   - `systemctl --user disable <service>`
 - Journal (terminal-attaching, no timeout):
   - `journalctl --user -u <service> --follow`
-- Edit unit file (terminal-attaching, no timeout):
-  - `${EDITOR} <unit file path>` (fallback `vi`)
-  - `systemctl --user daemon-reload` if the file content changed
+- Show unit file and drop-ins:
+  - `systemctl --user cat --no-pager -- <service>`
 
 ## Repository Layout
 
@@ -136,10 +133,8 @@ parsing, discovery, state parsing via a fake runner, and action availability.
 
 - Only `*.service` unit files are managed; ignore `.timer`, `.socket`, and other unit types for now.
 - No batch actions — operate on one service at a time.
-- `daemon-reload` is only ever triggered automatically after the `edit`
-  action changes a unit file; there is no manual daemon-reload action.
+- No unit-file editing or manual daemon reload.
 
 ## Open Questions / Future Considerations
 
-- Should it support editing unit files from within the TUI?
 - How should permission errors or missing user-session environment be handled?
